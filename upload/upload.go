@@ -261,13 +261,6 @@ func (p *Processor) processFile(ctx context.Context, fileHeader *multipart.FileH
 		return Result{}, fmt.Errorf("file too large: %d bytes (max: %d)", fileHeader.Size, p.options.MaxFileSize)
 	}
 
-	// Validate MIME type
-	if len(p.options.AllowedMIMETypes) > 0 {
-		if !p.isAllowedMIMEType(fileHeader.Header.Get("Content-Type")) {
-			return Result{}, fmt.Errorf("file type not allowed: %s", fileHeader.Header.Get("Content-Type"))
-		}
-	}
-
 	// Validate file extension
 	if len(p.options.AllowedExtensions) > 0 {
 		ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
@@ -282,6 +275,16 @@ func (p *Processor) processFile(ctx context.Context, fileHeader *multipart.FileH
 		return Result{}, fmt.Errorf("failed to open uploaded file: %w", err)
 	}
 	defer file.Close()
+
+	// Detect the MIME type from the file content. The client-supplied
+	// Content-Type header is not trusted for validation.
+	detectedMIMEType, err := sniffMIMEType(file)
+	if err != nil {
+		return Result{}, fmt.Errorf("failed to detect file type: %w", err)
+	}
+	if len(p.options.AllowedMIMETypes) > 0 && !p.isAllowedMIMEType(detectedMIMEType) {
+		return Result{}, fmt.Errorf("file type not allowed: %s", detectedMIMEType)
+	}
 
 	// Generate unique filename
 	filename := p.generateFilename(fileHeader.Filename)
@@ -309,12 +312,31 @@ func (p *Processor) processFile(ctx context.Context, fileHeader *multipart.FileH
 	return Result{
 		OriginalName: fileHeader.Filename,
 		Size:         fileHeader.Size,
-		MIMEType:     fileHeader.Header.Get("Content-Type"),
+		MIMEType:     detectedMIMEType,
 		URL:          url,
 		Path:         path,
 		Checksum:     checksum,
 		UploadedAt:   time.Now(),
 	}, nil
+}
+
+// sniffMIMEType detects the MIME type of a file from its first 512 bytes
+// and rewinds the file to the start. The returned type has any parameters
+// (e.g. "; charset=utf-8") stripped.
+func sniffMIMEType(file multipart.File) (string, error) {
+	buf := make([]byte, 512)
+	n, err := file.Read(buf)
+	if err != nil && err != io.EOF {
+		return "", fmt.Errorf("failed to read file content: %w", err)
+	}
+	detected := http.DetectContentType(buf[:n])
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("failed to reset file position: %w", err)
+	}
+	if base, _, found := strings.Cut(detected, ";"); found {
+		detected = strings.TrimSpace(base)
+	}
+	return detected, nil
 }
 
 // isAllowedMIMEType checks if a MIME type is allowed
@@ -374,10 +396,20 @@ func (p *Processor) ValidateFile(fileHeader *multipart.FileHeader) error {
 		return fmt.Errorf("file too large: %d bytes (max: %d)", fileHeader.Size, p.options.MaxFileSize)
 	}
 
-	// Check MIME type
+	// Check MIME type from file content (the client-supplied header is not trusted)
 	if len(p.options.AllowedMIMETypes) > 0 {
-		if !p.isAllowedMIMEType(fileHeader.Header.Get("Content-Type")) {
-			return fmt.Errorf("file type not allowed: %s", fileHeader.Header.Get("Content-Type"))
+		file, err := fileHeader.Open()
+		if err != nil {
+			return fmt.Errorf("failed to open uploaded file: %w", err)
+		}
+		defer file.Close()
+
+		detectedMIMEType, err := sniffMIMEType(file)
+		if err != nil {
+			return fmt.Errorf("failed to detect file type: %w", err)
+		}
+		if !p.isAllowedMIMEType(detectedMIMEType) {
+			return fmt.Errorf("file type not allowed: %s", detectedMIMEType)
 		}
 	}
 

@@ -11,9 +11,12 @@ import (
 
 // Common form processing logic shared between form.go and json.go
 
-// processFormFields processes form fields by collecting values, applying sanitizers, and setting field values
-func processFormFields(val reflect.Value, formData map[string][]string) map[string]string {
+// processFormFields processes form fields by collecting values, applying sanitizers, and setting field values.
+// It also returns per-field conversion errors for values that could not be
+// converted to the field's type, so they can be reported as validation errors.
+func processFormFields(val reflect.Value, formData map[string][]string) (map[string]string, ValidationErrors) {
 	fieldValues := make(map[string]string)
+	conversionErrors := make(ValidationErrors)
 	typ := val.Type()
 
 	for i := 0; i < val.NumField(); i++ {
@@ -38,15 +41,18 @@ func processFormFields(val reflect.Value, formData map[string][]string) map[stri
 		// Also store by lowercase field name for cross-field validation
 		fieldValues[strings.ToLower(fieldType.Name)] = value
 		if field.CanSet() {
-			setFieldValue(field, value)
+			if err := setFieldValue(field, value); err != nil {
+				conversionErrors[formTag] = append(conversionErrors[formTag], err.Error())
+			}
 		}
 	}
 
-	return fieldValues
+	return fieldValues, conversionErrors
 }
 
-// validateFormFields validates all form fields using the validation context
-func validateFormFields(val reflect.Value, fieldValues map[string]string) ValidationErrors {
+// validateFormFields validates all form fields using the validation context.
+// Conversion errors from processFormFields are merged into the result.
+func validateFormFields(val reflect.Value, fieldValues map[string]string, conversionErrors ValidationErrors) ValidationErrors {
 	errors := make(ValidationErrors)
 	typ := val.Type()
 
@@ -65,6 +71,10 @@ func validateFormFields(val reflect.Value, fieldValues map[string]string) Valida
 				errors[formTag] = fieldErrors
 			}
 		}
+	}
+
+	for field, fieldErrors := range conversionErrors {
+		errors[field] = append(errors[field], fieldErrors...)
 	}
 
 	return errors

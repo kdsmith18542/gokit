@@ -677,12 +677,13 @@ func (suite *IntegrationTestSuite) testCloudStorage(t *testing.T) {
 			AllowedMIMETypes: []string{"image/jpeg"},
 		})
 
-		fileData := []byte("s3 test image data")
+		// Content carries a JPEG signature: MIME validation sniffs file
+		// content, so the payload must actually be JPEG bytes.
+		fileData := []byte("\xff\xd8\xff\xe0s3 test image data")
 		fileName := "s3_test_image.jpg"
 
 		body := &bytes.Buffer{}
 		writer := multipart.NewWriter(body)
-		// Explicitly set content type for the test file to match allowed MIME types
 		part, err := writer.CreatePart(map[string][]string{
 			"Content-Disposition": {fmt.Sprintf(`form-data; name="%s"; filename="%s"`, "file", fileName)},
 			"Content-Type":        {"image/jpeg"},
@@ -723,12 +724,13 @@ func (suite *IntegrationTestSuite) testCloudStorage(t *testing.T) {
 			AllowedMIMETypes: []string{"application/pdf"},
 		})
 
-		fileData := []byte("gcs test pdf data")
+		// Content carries a PDF signature: MIME validation sniffs file
+		// content, so the payload must actually be PDF bytes.
+		fileData := []byte("%PDF-1.4 gcs test pdf data")
 		fileName := "gcs_test_document.pdf"
 
 		body := &bytes.Buffer{}
 		writer := multipart.NewWriter(body)
-		// Explicitly set content type for the test file to match allowed MIME types
 		part, err := writer.CreatePart(map[string][]string{
 			"Content-Disposition": {fmt.Sprintf(`form-data; name="%s"; filename="%s"`, "file", fileName)},
 			"Content-Type":        {"application/pdf"},
