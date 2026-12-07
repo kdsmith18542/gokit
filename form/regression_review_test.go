@@ -181,3 +181,51 @@ func TestRegression_EnableObservabilityDecodeDoesNotPanic(t *testing.T) {
 		t.Errorf("Expected Age 20, got %d", form.Age)
 	}
 }
+
+// Rules documented in docs/form.md must be implemented now that unknown
+// rules fail closed.
+
+type regressionDocsForm struct {
+	Username  string `form:"username" validate:"required,min=3,max=20,alphanum"`
+	Phone     string `form:"phone" validate:"len=10,numeric"`
+	BirthDate string `form:"birth_date" validate:"required,date"`
+	Nickname  string `form:"nickname" validate:"omitempty,alpha,min=2"`
+	Quantity  int    `form:"quantity" validate:"len=3"`
+}
+
+func TestRegression_DocumentedRulesAccept(t *testing.T) {
+	req := createRequest(map[string]string{
+		"username": "alice42", "phone": "5551234567", "birth_date": "1990-02-28", "quantity": "3",
+	})
+	var form regressionDocsForm
+	if errs := DecodeAndValidate(req, &form); len(errs) > 0 {
+		t.Fatalf("Expected documented rules to accept valid input, got: %v", errs)
+	}
+}
+
+func TestRegression_DocumentedRulesReject(t *testing.T) {
+	req := createRequest(map[string]string{
+		"username": "alice_42", "phone": "555123", "birth_date": "2026-02-30", "nickname": "x", "quantity": "4",
+	})
+	var form regressionDocsForm
+	errs := DecodeAndValidate(req, &form)
+	for _, field := range []string{"username", "phone", "birth_date", "nickname", "quantity"} {
+		if len(errs[field]) == 0 {
+			t.Errorf("Expected %s to be rejected, got errors: %v", field, errs)
+		}
+		for _, msg := range errs[field] {
+			if strings.Contains(msg, "Unknown validation rule") {
+				t.Errorf("%s: documented rule reported as unknown: %s", field, msg)
+			}
+		}
+	}
+}
+
+func TestRegression_ConversionErrorNotDuplicated(t *testing.T) {
+	req := createRequest(map[string]string{"age": "abc"})
+	var form regressionAgeForm
+	errs := DecodeAndValidate(req, &form)
+	if len(errs["age"]) != 1 {
+		t.Errorf("Expected exactly one error for unparseable age, got: %v", errs["age"])
+	}
+}

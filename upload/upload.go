@@ -42,6 +42,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"path/filepath"
@@ -282,6 +283,7 @@ func (p *Processor) processFile(ctx context.Context, fileHeader *multipart.FileH
 	if err != nil {
 		return Result{}, fmt.Errorf("failed to detect file type: %w", err)
 	}
+	detectedMIMEType = refineMIMEType(detectedMIMEType, fileHeader.Filename)
 	if len(p.options.AllowedMIMETypes) > 0 && !p.isAllowedMIMEType(detectedMIMEType) {
 		return Result{}, fmt.Errorf("file type not allowed: %s", detectedMIMEType)
 	}
@@ -325,8 +327,8 @@ func (p *Processor) processFile(ctx context.Context, fileHeader *multipart.FileH
 // (e.g. "; charset=utf-8") stripped.
 func sniffMIMEType(file multipart.File) (string, error) {
 	buf := make([]byte, 512)
-	n, err := file.Read(buf)
-	if err != nil && err != io.EOF {
+	n, err := io.ReadFull(file, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return "", fmt.Errorf("failed to read file content: %w", err)
 	}
 	detected := http.DetectContentType(buf[:n])
@@ -337,6 +339,62 @@ func sniffMIMEType(file multipart.File) (string, error) {
 		detected = strings.TrimSpace(base)
 	}
 	return detected, nil
+}
+
+// extensionMIMETypes covers common upload formats that content sniffing
+// reports only generically (text/plain, application/zip). It is consulted
+// before mime.TypeByExtension, whose table varies by platform.
+var extensionMIMETypes = map[string]string{
+	".csv":  "text/csv",
+	".tsv":  "text/tab-separated-values",
+	".txt":  "text/plain",
+	".md":   "text/markdown",
+	".json": "application/json",
+	".xml":  "application/xml",
+	".svg":  "image/svg+xml",
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	".odt":  "application/vnd.oasis.opendocument.text",
+	".ods":  "application/vnd.oasis.opendocument.spreadsheet",
+	".odp":  "application/vnd.oasis.opendocument.presentation",
+	".epub": "application/epub+zip",
+}
+
+// refineMIMEType narrows a generic sniffed type using the file extension,
+// but only when the content is consistent with it: text-like content may
+// become a text format (CSV, JSON, SVG, ...), and zip content may become a
+// zip-based document format (DOCX, ODT, EPUB, ...). Anything else, including
+// application/octet-stream, keeps the sniffed type, so a client cannot turn
+// arbitrary bytes into an allowed type by renaming the file.
+func refineMIMEType(sniffed, filename string) string {
+	ext := strings.ToLower(filepath.Ext(filename))
+	if ext == "" {
+		return sniffed
+	}
+	extType, ok := extensionMIMETypes[ext]
+	if !ok {
+		if extType = mime.TypeByExtension(ext); extType == "" {
+			return sniffed
+		}
+		if base, _, found := strings.Cut(extType, ";"); found {
+			extType = strings.TrimSpace(base)
+		}
+	}
+	switch sniffed {
+	case "text/plain", "text/xml":
+		if strings.HasPrefix(extType, "text/") || extType == "application/json" ||
+			extType == "application/xml" || extType == "image/svg+xml" {
+			return extType
+		}
+	case "application/zip":
+		if strings.HasPrefix(extType, "application/vnd.openxmlformats-officedocument.") ||
+			strings.HasPrefix(extType, "application/vnd.oasis.opendocument.") ||
+			extType == "application/epub+zip" {
+			return extType
+		}
+	}
+	return sniffed
 }
 
 // isAllowedMIMEType checks if a MIME type is allowed
@@ -408,6 +466,7 @@ func (p *Processor) ValidateFile(fileHeader *multipart.FileHeader) error {
 		if err != nil {
 			return fmt.Errorf("failed to detect file type: %w", err)
 		}
+		detectedMIMEType = refineMIMEType(detectedMIMEType, fileHeader.Filename)
 		if !p.isAllowedMIMEType(detectedMIMEType) {
 			return fmt.Errorf("file type not allowed: %s", detectedMIMEType)
 		}

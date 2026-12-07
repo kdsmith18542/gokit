@@ -336,9 +336,19 @@ func validateFieldWithContext(value, validateTag string, context ValidationConte
 		fieldKind = kind[0]
 	}
 
+	// omitempty: an empty value skips every other rule.
+	for _, rule := range validators {
+		if strings.TrimSpace(rule) == "omitempty" {
+			if value == "" {
+				return nil
+			}
+			break
+		}
+	}
+
 	for i := 0; i < len(validators); i++ {
 		validatorRule := strings.TrimSpace(validators[i])
-		if validatorRule == "" {
+		if validatorRule == "" || validatorRule == "omitempty" {
 			continue
 		}
 		parts := strings.SplitN(validatorRule, "=", 2)
@@ -378,7 +388,7 @@ func validateFieldWithContext(value, validateTag string, context ValidationConte
 				errors = append(errors, errorMsg)
 			}
 		} else if builtinValidator, exists := builtinValidators[validatorName]; exists {
-			if validatorName == "min" || validatorName == "max" {
+			if validatorName == "min" || validatorName == "max" || validatorName == "len" {
 				if errorMsg := builtinValidatorWithKind(value, param, fieldKind, validatorName); errorMsg != "" {
 					errors = append(errors, errorMsg)
 				}
@@ -414,7 +424,7 @@ func isKnownValidator(name string) bool {
 	if _, exists := builtinContextValidators[name]; exists {
 		return true
 	}
-	return name == "oneof"
+	return name == "oneof" || name == "omitempty"
 }
 
 // validateOneof checks that value is one of the allowed values.
@@ -452,6 +462,44 @@ func builtinValidatorWithKind(value, param string, kind reflect.Kind, validatorN
 		return validateMin(value, param, kind)
 	} else if validatorName == "max" {
 		return validateMax(value, param, kind)
+	} else if validatorName == "len" {
+		return validateLen(value, param, kind)
+	}
+	return ""
+}
+
+// validateAlphanumeric requires letters and digits only.
+func validateAlphanumeric(value, param string) string {
+	if value == "" {
+		return ""
+	}
+	for _, char := range value {
+		if !unicode.IsLetter(char) && !unicode.IsNumber(char) {
+			return ErrMustBeAlphanumeric
+		}
+	}
+	return ""
+}
+
+// validateLen validates an exact length (strings, counted in bytes like
+// min/max) or an exact value (numeric fields).
+func validateLen(value, param string, kind reflect.Kind) string {
+	want, err := strconv.ParseFloat(param, 64)
+	if err != nil {
+		return fmt.Sprintf("Invalid len rule: %q is not a number", param)
+	}
+	if isNumericType(kind) {
+		num, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return ErrMustBeNumber
+		}
+		if num != want {
+			return fmt.Sprintf("Must be exactly %v", param)
+		}
+		return ""
+	}
+	if len(value) != int(want) {
+		return fmt.Sprintf("Must be exactly %d characters long", int(want))
 	}
 	return ""
 }
@@ -656,14 +704,21 @@ var builtinValidators = map[string]func(value, param string) string{
 		}
 		return ""
 	},
-	"alphanumeric": func(value, param string) string {
+	"alphanumeric": validateAlphanumeric,
+	"alphanum":     validateAlphanumeric, // alias used in docs/form.md
+	// len is dispatched to validateLen (kind-aware); this entry registers the name.
+	"len": func(value, param string) string {
+		return validateLen(value, param, reflect.String)
+	},
+	"date": func(value, param string) string {
 		if value == "" {
 			return ""
 		}
-		for _, char := range value {
-			if !unicode.IsLetter(char) && !unicode.IsNumber(char) {
-				return ErrMustBeAlphanumeric
-			}
+		if !dateRegex.MatchString(value) {
+			return "Must be a valid date (YYYY-MM-DD)"
+		}
+		if _, err := time.Parse("2006-01-02", value); err != nil {
+			return "Must be a valid date (YYYY-MM-DD)"
 		}
 		return ""
 	},

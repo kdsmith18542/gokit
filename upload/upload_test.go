@@ -613,3 +613,43 @@ func TestRegression_ValidateFileSniffsContent(t *testing.T) {
 		t.Error("Expected ValidateFile to reject text content claiming to be image/png")
 	}
 }
+
+func TestRegression_ExtensionRefinesGenericSniffedType(t *testing.T) {
+	cases := []struct {
+		name, filename, allowed string
+		content                 []byte
+		wantType                string
+		wantOK                  bool
+	}{
+		{"json", "data.json", "application/json", []byte(`{"a":1}`), "application/json", true},
+		{"csv", "data.csv", "text/csv", []byte("a,b\n1,2\n"), "text/csv", true},
+		{"docx", "doc.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			[]byte("PK\x03\x04\x14\x00\x00\x00\x08\x00"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", true},
+		// Renaming arbitrary bytes must not make them an allowed type.
+		{"binary as json", "evil.json", "application/json", []byte{0x00, 0x01, 0x02, 0xff, 0xfe}, "", false},
+		// Text content cannot become a zip-based format.
+		{"text as docx", "evil.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			[]byte("plain text"), "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			processor := NewProcessor(storage.NewMockStorage(), Options{AllowedMIMETypes: []string{c.allowed}})
+			buf, contentType := buildMultipartRequest(t, c.filename, "application/octet-stream", c.content)
+			req := httptest.NewRequest("POST", "/upload", buf)
+			req.Header.Set("Content-Type", contentType)
+			results, err := processor.Process(req, "file")
+			if !c.wantOK {
+				if err == nil {
+					t.Fatalf("Expected rejection, got %+v", results)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Expected acceptance, got: %v", err)
+			}
+			if results[0].MIMEType != c.wantType {
+				t.Errorf("MIMEType = %q, want %q", results[0].MIMEType, c.wantType)
+			}
+		})
+	}
+}

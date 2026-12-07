@@ -63,6 +63,12 @@ func validateFormFields(val reflect.Value, fieldValues map[string]string, conver
 		if formTag == "" {
 			formTag = strings.ToLower(fieldType.Name)
 		}
+		if _, failed := conversionErrors[formTag]; failed {
+			// The value could not be decoded into the field's type; the
+			// conversion error (merged below) already explains why, so
+			// running rules against it would only add duplicate messages.
+			continue
+		}
 		value := fieldValues[formTag]
 		validateTag := fieldType.Tag.Get("validate")
 		if validateTag != "" {
