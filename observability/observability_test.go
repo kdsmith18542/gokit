@@ -433,3 +433,19 @@ func (t *testObserver) OnUploadError(ctx context.Context, fileName string, error
 func (t *testObserver) OnStorageOperation(ctx context.Context, operation string, storageType string, duration time.Duration, success bool) {
 	t.storageOperationCount++
 }
+
+// Regression (2026-12-07 review, B25): SetObserver(nil) must not leave a nil
+// global observer for callers of GetObserver to dereference.
+func TestRegression_SetObserverNilIsSafe(t *testing.T) {
+	SetObserver(nil)
+
+	observer := GetObserver()
+	if observer == nil {
+		t.Fatal("GetObserver returned nil after SetObserver(nil)")
+	}
+
+	// Must not panic.
+	observer.OnFormValidationStart(context.Background(), "test-form")
+	observer.OnFormValidationEnd(context.Background(), "test-form", 0, 0)
+	observer.OnUploadStart(context.Background(), "file.txt", 1)
+}

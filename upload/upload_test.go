@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http/httptest"
+	"net/textproto"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,11 @@ import (
 
 	"github.com/kdsmith18542/gokit/upload/storage"
 )
+
+// testJPEGContent is a 17-byte payload with a JPEG signature, so content
+// sniffing detects image/jpeg. (Plain-text payloads in .jpg fixtures only
+// passed when the processor trusted the client-supplied Content-Type.)
+var testJPEGContent = []byte("\xff\xd8\xff\xe0test content!")
 
 func TestNewProcessor(t *testing.T) {
 	mockStorage := storage.NewMockStorage()
@@ -181,7 +187,7 @@ func TestProcessWithHooks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create form file: %v", err)
 	}
-	if _, err := part.Write([]byte("test file content")); err != nil {
+	if _, err := part.Write(testJPEGContent); err != nil {
 		t.Fatalf("Failed to write test file content: %v", err)
 	}
 	writer.Close()
@@ -234,7 +240,7 @@ func TestProcessWithContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create form file: %v", err)
 	}
-	if _, err := part.Write([]byte("test file content")); err != nil {
+	if _, err := part.Write(testJPEGContent); err != nil {
 		t.Fatalf("Failed to write test file content: %v", err)
 	}
 	writer.Close()
@@ -285,7 +291,7 @@ func TestProcessSingleWithContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create form file: %v", err)
 	}
-	if _, err := part.Write([]byte("test file content")); err != nil {
+	if _, err := part.Write(testJPEGContent); err != nil {
 		t.Fatalf("Failed to write test file content: %v", err)
 	}
 	writer.Close()
@@ -343,7 +349,7 @@ func TestHookExecutionOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create form file: %v", err)
 	}
-	if _, err := part.Write([]byte("test file content")); err != nil {
+	if _, err := part.Write(testJPEGContent); err != nil {
 		t.Fatalf("Failed to write test file content: %v", err)
 	}
 	writer.Close()
@@ -405,7 +411,7 @@ func TestHookConcurrency(t *testing.T) {
 				t.Errorf("Failed to create form file: %v", err)
 				return
 			}
-			if _, err := part.Write([]byte("test file content")); err != nil {
+			if _, err := part.Write(testJPEGContent); err != nil {
 				t.Errorf("Failed to write part content for TestHookConcurrency: %v", err)
 				return
 			}
@@ -520,5 +526,130 @@ func TestProcessNoFiles(t *testing.T) {
 
 	if !strings.Contains(err.Error(), "no files found") {
 		t.Errorf("Expected 'no files found' error, got: %v", err)
+	}
+}
+
+// Regression tests for the 2026-12-07 review (B1): MIME validation must use
+// the sniffed content type, not the client-supplied Content-Type header.
+
+var testPNGContent = []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+func buildMultipartRequest(t *testing.T, filename, partContentType string, content []byte) (reqBody *bytes.Buffer, contentType string) {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename))
+	header.Set("Content-Type", partContentType)
+	part, err := writer.CreatePart(header)
+	if err != nil {
+		t.Fatalf("Failed to create form part: %v", err)
+	}
+	if _, err := part.Write(content); err != nil {
+		t.Fatalf("Failed to write part content: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Failed to close writer: %v", err)
+	}
+	return &buf, writer.FormDataContentType()
+}
+
+func TestRegression_SniffedTypeMismatchRejectedDespiteLyingHeader(t *testing.T) {
+	mockStorage := storage.NewMockStorage()
+	processor := NewProcessor(mockStorage, Options{
+		AllowedMIMETypes: []string{"image/png"},
+	})
+
+	// Header claims image/png; content is plain text.
+	buf, contentType := buildMultipartRequest(t, "fake.png", "image/png", []byte("this is not a png"))
+	req := httptest.NewRequest("POST", "/upload", buf)
+	req.Header.Set("Content-Type", contentType)
+
+	if _, err := processor.Process(req, "file"); err == nil {
+		t.Error("Expected rejection for text content claiming to be image/png")
+	} else if !strings.Contains(err.Error(), "file type not allowed") {
+		t.Errorf("Expected file-type rejection, got: %v", err)
+	}
+}
+
+func TestRegression_SniffedTypeAcceptedDespiteWrongHeader(t *testing.T) {
+	mockStorage := storage.NewMockStorage()
+	processor := NewProcessor(mockStorage, Options{
+		AllowedMIMETypes: []string{"image/png"},
+	})
+
+	// Header claims text/plain; content is a real PNG signature.
+	buf, contentType := buildMultipartRequest(t, "real.png", "text/plain", testPNGContent)
+	req := httptest.NewRequest("POST", "/upload", buf)
+	req.Header.Set("Content-Type", contentType)
+
+	results, err := processor.Process(req, "file")
+	if err != nil {
+		t.Fatalf("Expected PNG content to be accepted, got: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("Expected 1 result, got %d", len(results))
+	}
+	if results[0].MIMEType != "image/png" {
+		t.Errorf("Expected detected MIME type image/png, got %q", results[0].MIMEType)
+	}
+}
+
+func TestRegression_ValidateFileSniffsContent(t *testing.T) {
+	mockStorage := storage.NewMockStorage()
+	processor := NewProcessor(mockStorage, Options{
+		AllowedMIMETypes: []string{"image/png"},
+	})
+
+	buf, contentType := buildMultipartRequest(t, "fake.png", "image/png", []byte("this is not a png"))
+	req := httptest.NewRequest("POST", "/upload", buf)
+	req.Header.Set("Content-Type", contentType)
+	if err := req.ParseMultipartForm(32 << 20); err != nil {
+		t.Fatalf("Failed to parse multipart form: %v", err)
+	}
+	fileHeader := req.MultipartForm.File["file"][0]
+
+	if err := processor.ValidateFile(fileHeader); err == nil {
+		t.Error("Expected ValidateFile to reject text content claiming to be image/png")
+	}
+}
+
+func TestRegression_ExtensionRefinesGenericSniffedType(t *testing.T) {
+	cases := []struct {
+		name, filename, allowed string
+		content                 []byte
+		wantType                string
+		wantOK                  bool
+	}{
+		{"json", "data.json", "application/json", []byte(`{"a":1}`), "application/json", true},
+		{"csv", "data.csv", "text/csv", []byte("a,b\n1,2\n"), "text/csv", true},
+		{"docx", "doc.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			[]byte("PK\x03\x04\x14\x00\x00\x00\x08\x00"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", true},
+		// Renaming arbitrary bytes must not make them an allowed type.
+		{"binary as json", "evil.json", "application/json", []byte{0x00, 0x01, 0x02, 0xff, 0xfe}, "", false},
+		// Text content cannot become a zip-based format.
+		{"text as docx", "evil.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			[]byte("plain text"), "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			processor := NewProcessor(storage.NewMockStorage(), Options{AllowedMIMETypes: []string{c.allowed}})
+			buf, contentType := buildMultipartRequest(t, c.filename, "application/octet-stream", c.content)
+			req := httptest.NewRequest("POST", "/upload", buf)
+			req.Header.Set("Content-Type", contentType)
+			results, err := processor.Process(req, "file")
+			if !c.wantOK {
+				if err == nil {
+					t.Fatalf("Expected rejection, got %+v", results)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Expected acceptance, got: %v", err)
+			}
+			if results[0].MIMEType != c.wantType {
+				t.Errorf("MIMEType = %q, want %q", results[0].MIMEType, c.wantType)
+			}
+		})
 	}
 }

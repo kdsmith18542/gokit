@@ -33,7 +33,7 @@ func TestMiddleware(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to create form file: %v", err)
 		}
-		if _, err := part.Write([]byte("test file content")); err != nil {
+		if _, err := part.Write(testJPEGContent); err != nil {
 			t.Fatalf("Failed to write test file content: %v", err)
 		}
 		writer.Close()
@@ -136,7 +136,7 @@ func TestSingleUploadMiddleware(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create form file: %v", err)
 	}
-	if _, err := part.Write([]byte("test file content")); err != nil {
+	if _, err := part.Write(testJPEGContent); err != nil {
 		t.Fatalf("Failed to write test file content: %v", err)
 	}
 	writer.Close()
@@ -189,7 +189,7 @@ func TestMiddlewareWithContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create form file: %v", err)
 	}
-	if _, err := part.Write([]byte("test file content")); err != nil {
+	if _, err := part.Write(testJPEGContent); err != nil {
 		t.Fatalf("Failed to write test file content: %v", err)
 	}
 	writer.Close()
@@ -353,7 +353,7 @@ func TestSuccessHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create form file: %v", err)
 	}
-	if _, err := part.Write([]byte("test file content")); err != nil {
+	if _, err := part.Write(testJPEGContent); err != nil {
 		t.Fatalf("Failed to write part content for TestSuccessHandler: %v", err)
 	}
 	if err := writer.Close(); err != nil {

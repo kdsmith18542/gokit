@@ -69,7 +69,7 @@ func DecodeAndValidateJSON(ctx context.Context, reader io.Reader, v interface{})
 	}
 
 	// First pass: collect all field values and apply sanitizers
-	fieldValues := processFormFields(val, formData)
+	fieldValues, conversionErrors := processFormFields(val, formData)
 
 	if obs := getObserver(); obs != nil {
 		obs.OnDecodeEnd(ctx, formName, nil)
@@ -77,7 +77,7 @@ func DecodeAndValidateJSON(ctx context.Context, reader io.Reader, v interface{})
 	}
 
 	// Second pass: validate fields
-	errors = validateFormFields(val, fieldValues)
+	errors = validateFormFields(val, fieldValues, conversionErrors)
 
 	handleFormObservability(ctx, formName, errors, start)
 
@@ -121,7 +121,7 @@ func DecodeAndValidateMap(ctx context.Context, data map[string]interface{}, v in
 	val := reflect.ValueOf(v).Elem()
 
 	// First pass: collect all field values and apply sanitizers
-	fieldValues := processFormFields(val, formData)
+	fieldValues, conversionErrors := processFormFields(val, formData)
 
 	if obs := getObserver(); obs != nil {
 		obs.OnDecodeEnd(ctx, formName, nil)
@@ -129,7 +129,7 @@ func DecodeAndValidateMap(ctx context.Context, data map[string]interface{}, v in
 	}
 
 	// Second pass: validate fields
-	errors = validateFormFields(val, fieldValues)
+	errors = validateFormFields(val, fieldValues, conversionErrors)
 
 	handleFormObservability(ctx, formName, errors, start)
 

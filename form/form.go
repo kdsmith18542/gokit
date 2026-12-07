@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"math"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -299,7 +300,7 @@ func DecodeAndValidateWithContext(ctx context.Context, r *http.Request, v interf
 	}
 
 	// First pass: collect all field values and apply sanitizers
-	fieldValues := processFormFields(val, formData)
+	fieldValues, conversionErrors := processFormFields(val, formData)
 
 	if obs := getObserver(); obs != nil {
 		obs.OnDecodeEnd(ctx, formName, nil)
@@ -307,7 +308,7 @@ func DecodeAndValidateWithContext(ctx context.Context, r *http.Request, v interf
 	}
 
 	// Second pass: validate fields
-	validationErrors := validateFormFields(val, fieldValues)
+	validationErrors := validateFormFields(val, fieldValues, conversionErrors)
 
 	handleFormObservability(ctx, formName, validationErrors, start)
 
@@ -335,13 +336,46 @@ func validateFieldWithContext(value, validateTag string, context ValidationConte
 		fieldKind = kind[0]
 	}
 
-	for _, validatorRule := range validators {
-		validatorRule = strings.TrimSpace(validatorRule)
+	// omitempty: an empty value skips every other rule.
+	for _, rule := range validators {
+		if strings.TrimSpace(rule) == "omitempty" {
+			if value == "" {
+				return nil
+			}
+			break
+		}
+	}
+
+	for i := 0; i < len(validators); i++ {
+		validatorRule := strings.TrimSpace(validators[i])
+		if validatorRule == "" || validatorRule == "omitempty" {
+			continue
+		}
 		parts := strings.SplitN(validatorRule, "=", 2)
 		validatorName := parts[0]
 		var param string
 		if len(parts) > 1 {
 			param = parts[1]
+		}
+
+		// oneof takes a list of allowed values. Values may be space-separated
+		// (oneof=red green) or comma-separated (oneof=red,green); because the
+		// tag itself is comma-split, bare tokens following a oneof rule that
+		// do not name a known validator are treated as additional values.
+		if validatorName == "oneof" {
+			values := strings.Fields(param)
+			for i+1 < len(validators) {
+				next := strings.TrimSpace(validators[i+1])
+				if next == "" || strings.Contains(next, "=") || isKnownValidator(next) {
+					break
+				}
+				values = append(values, next)
+				i++
+			}
+			if errorMsg := validateOneof(value, values); errorMsg != "" {
+				errors = append(errors, errorMsg)
+			}
+			continue
 		}
 
 		// Check context validators first (for cross-field validation)
@@ -354,7 +388,7 @@ func validateFieldWithContext(value, validateTag string, context ValidationConte
 				errors = append(errors, errorMsg)
 			}
 		} else if builtinValidator, exists := builtinValidators[validatorName]; exists {
-			if validatorName == "min" || validatorName == "max" {
+			if validatorName == "min" || validatorName == "max" || validatorName == "len" {
 				if errorMsg := builtinValidatorWithKind(value, param, fieldKind, validatorName); errorMsg != "" {
 					errors = append(errors, errorMsg)
 				}
@@ -367,10 +401,47 @@ func validateFieldWithContext(value, validateTag string, context ValidationConte
 			if errorMsg := builtinContextValidator(value, param, context); errorMsg != "" {
 				errors = append(errors, errorMsg)
 			}
+		} else {
+			// Fail closed: an unknown rule is a configuration error, not a pass.
+			errors = append(errors, fmt.Sprintf("Unknown validation rule %q", validatorName))
 		}
 	}
 
 	return errors
+}
+
+// isKnownValidator reports whether name resolves to a registered or built-in validator.
+func isKnownValidator(name string) bool {
+	if _, exists := registry.contextValidators[name]; exists {
+		return true
+	}
+	if _, exists := registry.validators[name]; exists {
+		return true
+	}
+	if _, exists := builtinValidators[name]; exists {
+		return true
+	}
+	if _, exists := builtinContextValidators[name]; exists {
+		return true
+	}
+	return name == "oneof" || name == "omitempty"
+}
+
+// validateOneof checks that value is one of the allowed values.
+// Empty values pass (use "required" to reject them), matching other built-ins.
+func validateOneof(value string, allowed []string) string {
+	if value == "" {
+		return ""
+	}
+	if len(allowed) == 0 {
+		return "Invalid oneof rule: no allowed values specified"
+	}
+	for _, candidate := range allowed {
+		if value == candidate {
+			return ""
+		}
+	}
+	return fmt.Sprintf("Must be one of: %s", strings.Join(allowed, ", "))
 }
 
 // isNumericType checks if a reflect.Kind represents a numeric type
@@ -391,6 +462,44 @@ func builtinValidatorWithKind(value, param string, kind reflect.Kind, validatorN
 		return validateMin(value, param, kind)
 	} else if validatorName == "max" {
 		return validateMax(value, param, kind)
+	} else if validatorName == "len" {
+		return validateLen(value, param, kind)
+	}
+	return ""
+}
+
+// validateAlphanumeric requires letters and digits only.
+func validateAlphanumeric(value, param string) string {
+	if value == "" {
+		return ""
+	}
+	for _, char := range value {
+		if !unicode.IsLetter(char) && !unicode.IsNumber(char) {
+			return ErrMustBeAlphanumeric
+		}
+	}
+	return ""
+}
+
+// validateLen validates an exact length (strings, counted in bytes like
+// min/max) or an exact value (numeric fields).
+func validateLen(value, param string, kind reflect.Kind) string {
+	want, err := strconv.ParseFloat(param, 64)
+	if err != nil {
+		return fmt.Sprintf("Invalid len rule: %q is not a number", param)
+	}
+	if isNumericType(kind) {
+		num, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return ErrMustBeNumber
+		}
+		if num != want {
+			return fmt.Sprintf("Must be exactly %v", param)
+		}
+		return ""
+	}
+	if len(value) != int(want) {
+		return fmt.Sprintf("Must be exactly %d characters long", int(want))
 	}
 	return ""
 }
@@ -445,36 +554,82 @@ func validateMax(value, param string, kind reflect.Kind) string {
 	return ""
 }
 
-// setFieldValue sets a field value based on its type
-func setFieldValue(field reflect.Value, value string) {
+// setFieldValue sets a field value based on its type. It returns an error
+// when a non-empty value cannot be converted to the field's type, so callers
+// can surface the failure instead of silently leaving a zero value.
+func setFieldValue(field reflect.Value, value string) error {
 	switch field.Kind() {
 	case reflect.String:
 		field.SetString(value)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		if value != "" {
-			if intVal, err := strconv.ParseInt(value, 10, 64); err == nil {
-				field.SetInt(intVal)
+			intVal, err := parseIntValue(value, field.Type().Bits())
+			if err != nil {
+				return err
 			}
+			field.SetInt(intVal)
 		}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		if value != "" {
-			if uintVal, err := strconv.ParseUint(value, 10, 64); err == nil {
-				field.SetUint(uintVal)
+			uintVal, err := parseUintValue(value, field.Type().Bits())
+			if err != nil {
+				return err
 			}
+			field.SetUint(uintVal)
 		}
 	case reflect.Float32, reflect.Float64:
 		if value != "" {
-			if floatVal, err := strconv.ParseFloat(value, 64); err == nil {
-				field.SetFloat(floatVal)
+			floatVal, err := strconv.ParseFloat(value, field.Type().Bits())
+			if err != nil {
+				return fmt.Errorf("%s", ErrMustBeNumber)
 			}
+			field.SetFloat(floatVal)
 		}
 	case reflect.Bool:
 		if value != "" {
-			if boolVal, err := strconv.ParseBool(value); err == nil {
-				field.SetBool(boolVal)
+			boolVal, err := strconv.ParseBool(value)
+			if err != nil {
+				return fmt.Errorf("Must be true or false")
 			}
+			field.SetBool(boolVal)
 		}
 	}
+	return nil
+}
+
+// parseIntValue parses a signed integer, accepting integral float literals
+// such as "18.0". Non-integral or unparseable values are an error.
+func parseIntValue(value string, bitSize int) (int64, error) {
+	if intVal, err := strconv.ParseInt(value, 10, bitSize); err == nil {
+		return intVal, nil
+	}
+	floatVal, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(floatVal) || math.IsInf(floatVal, 0) || math.Trunc(floatVal) != floatVal {
+		return 0, fmt.Errorf("Must be a whole number")
+	}
+	intVal := int64(floatVal)
+	if float64(intVal) != floatVal || (bitSize < 64 && (intVal < -(1<<(bitSize-1)) || intVal > (1<<(bitSize-1))-1)) {
+		return 0, fmt.Errorf("Must be a whole number")
+	}
+	return intVal, nil
+}
+
+// parseUintValue parses an unsigned integer, accepting integral float
+// literals such as "18.0". Negative, non-integral, or unparseable values
+// are an error.
+func parseUintValue(value string, bitSize int) (uint64, error) {
+	if uintVal, err := strconv.ParseUint(value, 10, bitSize); err == nil {
+		return uintVal, nil
+	}
+	floatVal, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(floatVal) || math.IsInf(floatVal, 0) || math.Trunc(floatVal) != floatVal || floatVal < 0 {
+		return 0, fmt.Errorf("Must be a whole number")
+	}
+	uintVal := uint64(floatVal)
+	if float64(uintVal) != floatVal || (bitSize < 64 && uintVal > (1<<bitSize)-1) {
+		return 0, fmt.Errorf("Must be a whole number")
+	}
+	return uintVal, nil
 }
 
 // builtinValidators contains all built-in validation functions
@@ -549,14 +704,21 @@ var builtinValidators = map[string]func(value, param string) string{
 		}
 		return ""
 	},
-	"alphanumeric": func(value, param string) string {
+	"alphanumeric": validateAlphanumeric,
+	"alphanum":     validateAlphanumeric, // alias used in docs/form.md
+	// len is dispatched to validateLen (kind-aware); this entry registers the name.
+	"len": func(value, param string) string {
+		return validateLen(value, param, reflect.String)
+	},
+	"date": func(value, param string) string {
 		if value == "" {
 			return ""
 		}
-		for _, char := range value {
-			if !unicode.IsLetter(char) && !unicode.IsNumber(char) {
-				return ErrMustBeAlphanumeric
-			}
+		if !dateRegex.MatchString(value) {
+			return "Must be a valid date (YYYY-MM-DD)"
+		}
+		if _, err := time.Parse("2006-01-02", value); err != nil {
+			return "Must be a valid date (YYYY-MM-DD)"
 		}
 		return ""
 	},

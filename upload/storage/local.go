@@ -237,18 +237,10 @@ func (l *LocalStorage) ListFiles() ([]string, error) {
 // GetSignedURL generates a pre-signed URL for temporary access to a file.
 // The filename parameter should match the internal path returned by Store().
 // The expiration parameter specifies how long the URL should be valid.
-// Returns an error if the storage backend doesn't support signed URLs.
+// Local storage cannot sign URLs, so this always returns an error rather
+// than an unsigned URL masquerading as a signed one.
 func (l *LocalStorage) GetSignedURL(filename string, expiration time.Duration) (string, error) {
-	// Local storage doesn't support signed URLs, so we return the regular URL
-	// with a note that it's not actually signed
-	url := l.GetURL(filename)
-	if url == "" {
-		return "", fmt.Errorf("signed URLs not supported for local storage")
-	}
-
-	// For local storage, we just return the regular URL
-	// In a real implementation, you might want to add some form of access control
-	return url, nil
+	return "", fmt.Errorf("signed URLs not supported for local storage")
 }
 
 // GetReader returns a reader for the specified file in local storage.

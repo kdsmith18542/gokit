@@ -114,13 +114,23 @@ func Init(config Config) error {
 	return nil
 }
 
-// SetObserver sets a custom observer for observability events
+// SetObserver sets a custom observer for observability events.
+// Passing nil resets the observer to the no-op observer, so GetObserver
+// never returns nil.
 func SetObserver(observer Observer) {
+	if observer == nil {
+		globalObserver = &noopObserver{}
+		return
+	}
 	globalObserver = observer
 }
 
-// GetObserver returns the current observer instance
+// GetObserver returns the current observer instance. It never returns nil:
+// if no observer is set, a no-op observer is returned.
 func GetObserver() Observer {
+	if globalObserver == nil {
+		return &noopObserver{}
+	}
 	return globalObserver
 }
 

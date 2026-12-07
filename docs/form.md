@@ -89,6 +89,11 @@ errs := validator.DecodeAndValidateMap(ctx, data, &user)
 | `numeric` | Must be numeric | `validate:"numeric"` |
 | `alpha` | Alphabetic characters only | `validate:"alpha"` |
 | `alphanum` | Alphanumeric characters only | `validate:"alphanum"` |
+| `date` | Valid calendar date (YYYY-MM-DD) | `validate:"date"` |
+| `oneof` | One of the listed values (space- or comma-separated) | `validate:"oneof=red green"` |
+| `omitempty` | Skip all other rules when the field is empty | `validate:"omitempty,email"` |
+
+Unknown rule names are rejected with an `Unknown validation rule` error rather than ignored, so a typo in a tag fails closed.
 
 ### String Validation
 

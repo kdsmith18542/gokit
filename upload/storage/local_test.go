@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLocalStorage_StoreAndGet(t *testing.T) {
@@ -107,5 +108,24 @@ func TestLocalStorage_NilReader(t *testing.T) {
 	_, err := storage.Store("file.txt", nil)
 	if err == nil {
 		t.Error("Expected error for nil reader")
+	}
+}
+
+// Regression (2026-12-07 review, B4): local storage must not return an
+// unsigned URL as if it were signed, even when a base URL is configured
+// (previously GetSignedURL returned the plain URL with a nil error).
+func TestLocalStorage_GetSignedURLUnsupported(t *testing.T) {
+	storage := NewLocalWithURL(t.TempDir(), "http://localhost:8080/files")
+
+	if _, err := storage.Store("test.txt", strings.NewReader("content")); err != nil {
+		t.Fatalf("Failed to store file: %v", err)
+	}
+
+	signedURL, err := storage.GetSignedURL("test.txt", 15*time.Minute)
+	if err == nil {
+		t.Error("Expected error for local storage signed URL")
+	}
+	if signedURL != "" {
+		t.Errorf("Expected empty URL on error, got %q", signedURL)
 	}
 }
